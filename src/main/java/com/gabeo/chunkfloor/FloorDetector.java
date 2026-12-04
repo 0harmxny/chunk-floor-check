@@ -74,7 +74,8 @@ public final class FloorDetector {
 
         int voidSections = 0;
         int voidSectionMask = 0;
-        // Sections whose whole 16-block span lies below the ceiling.
+        // Empty sections counted only when they start at the world floor and run upward without a gap.
+        // A fully-air section higher up with a solid floor below it is a natural cave, not missing terrain.
         for (int i = 0; i < sections.length && i < 31; i++) {
             int bottom = minY + i * 16;
             if (bottom + 16 > ceiling) break;
@@ -82,6 +83,8 @@ public final class FloorDetector {
             if (s == null || s.hasOnlyAir()) {
                 voidSections++;
                 voidSectionMask |= 1 << i;
+            } else {
+                break;
             }
         }
 

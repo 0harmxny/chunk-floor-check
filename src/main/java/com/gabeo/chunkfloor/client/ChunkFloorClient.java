@@ -5,12 +5,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.gabeo.chunkfloor.ChunkFloorMod;
 import com.gabeo.chunkfloor.FloorConfig;
 import com.gabeo.chunkfloor.FloorDetector;
 import com.gabeo.chunkfloor.FloorLog;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.BoolArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
@@ -186,15 +189,13 @@ public class ChunkFloorClient implements ClientModInitializer {
                 .then(ClientCommands.literal("status").executes(ChunkFloorClient::status))
                 .then(ClientCommands.literal("scan").executes(ChunkFloorClient::scanLoaded))
                 .then(ClientCommands.literal("here").executes(ChunkFloorClient::here))
-                .then(ClientCommands.literal("fix")
-                        .executes(c -> fix(c, -1, false))
-                        .then(ClientCommands.literal("stop").executes(c -> {
-                            c.getSource().sendFeedback(OpCommandRepair.stop());
-                            return 1;
-                        }))
-                        .then(ClientCommands.literal("here").executes(c -> fix(c, 0, true)))
-                        .then(ClientCommands.argument("radius", IntegerArgumentType.integer(0, 64))
-                                .executes(c -> fix(c, IntegerArgumentType.getInteger(c, "radius"), true))))
+                .then(fixCommand("fix"))
+                .then(fixCommand("repair"))
+                .then(ClientCommands.literal("stop").executes(ChunkFloorClient::stop))
+                .then(ClientCommands.literal("scanall").executes(ChunkFloorClient::scanAll))
+                .then(ClientCommands.literal("seed")
+                        .executes(ChunkFloorClient::showSeed)
+                        .then(ClientCommands.argument("value", StringArgumentType.word()).executes(ChunkFloorClient::setSeed)))
                 .then(ClientCommands.literal("list")
                         .executes(c -> list(c, 1))
                         .then(ClientCommands.argument("page", IntegerArgumentType.integer(1))
@@ -229,11 +230,89 @@ public class ChunkFloorClient implements ClientModInitializer {
                 }))));
     }
 
+    /** /floorcheck fix and /floorcheck repair: the same command under two names. */
+    private static LiteralArgumentBuilder<FabricClientCommandSource> fixCommand(String name) {
+        return ClientCommands.literal(name)
+                .executes(c -> fix(c, -1, false))
+                .then(ClientCommands.literal("stop").executes(ChunkFloorClient::stop))
+                .then(ClientCommands.literal("all").executes(ChunkFloorClient::fixAll))
+                .then(ClientCommands.literal("here").executes(c -> fix(c, 0, true)))
+                .then(ClientCommands.argument("radius", IntegerArgumentType.integer(0, 64))
+                        .executes(c -> fix(c, IntegerArgumentType.getInteger(c, "radius"), true)));
+    }
+
+    private static int stop(CommandContext<FabricClientCommandSource> c) {
+        Minecraft mc = c.getSource().getClient();
+        IntegratedServer sp = mc.getSingleplayerServer();
+        if (OpCommandRepair.running()) {
+            c.getSource().sendFeedback(OpCommandRepair.stop());
+        } else if (sp != null) {
+            ChunkFloorMod.clientRequest(sp, mc.player.getUUID(), c.getSource().getLevel().dimension(), "stop", 0, List.of());
+        } else {
+            c.getSource().sendFeedback(OpCommandRepair.stop());
+        }
+        return 1;
+    }
+
+    private static int fixAll(CommandContext<FabricClientCommandSource> c) {
+        Minecraft mc = c.getSource().getClient();
+        IntegratedServer sp = mc.getSingleplayerServer();
+        if (sp != null) {
+            ChunkFloorMod.clientRequest(sp, mc.player.getUUID(), c.getSource().getLevel().dimension(), "repairall", 0, List.of());
+            return 1;
+        }
+        return fix(c, -1, false);
+    }
+
+    private static int scanAll(CommandContext<FabricClientCommandSource> c) {
+        Minecraft mc = c.getSource().getClient();
+        IntegratedServer sp = mc.getSingleplayerServer();
+        if (sp != null) {
+            ChunkFloorMod.clientRequest(sp, mc.player.getUUID(), c.getSource().getLevel().dimension(), "scanall", 0, List.of());
+            return 1;
+        }
+        c.getSource().sendFeedback(Component.literal("[FloorCheck] scanall reads the world's save files, which only the "
+                + "computer hosting the world can do. Checking everything loaded around you instead; fly around to cover more.")
+                .withStyle(ChatFormatting.GOLD));
+        return scanLoaded(c);
+    }
+
+    private static int showSeed(CommandContext<FabricClientCommandSource> c) {
+        Minecraft mc = c.getSource().getClient();
+        Long s = OpCommandRepair.knownSeed(serverKey(mc));
+        c.getSource().sendFeedback(Component.literal(s == null
+                ? "[FloorCheck] No seed known for this server yet. It's read automatically with /seed when you repair, or set it with /floorcheck seed <number>."
+                : "[FloorCheck] Seed used for repairs on this server: " + s));
+        return 1;
+    }
+
+    private static int setSeed(CommandContext<FabricClientCommandSource> c) {
+        Minecraft mc = c.getSource().getClient();
+        String v = StringArgumentType.getString(c, "value");
+        long s;
+        try {
+            s = Long.parseLong(v);
+        } catch (NumberFormatException e) {
+            s = v.hashCode(); // vanilla turns text seeds into numbers the same way
+        }
+        OpCommandRepair.setSeed(serverKey(mc), s);
+        c.getSource().sendFeedback(Component.literal("[FloorCheck] Repairs on this server will use seed " + s + "."));
+        return 1;
+    }
+
     /** radius < 0 = every recorded bad chunk that is currently loaded. useRadius also re-checks the area first. */
     private static int fix(CommandContext<FabricClientCommandSource> c, int radius, boolean useRadius) {
         Minecraft mc = c.getSource().getClient();
         ClientLevel level = c.getSource().getLevel();
         ChunkPos cp = mc.player.chunkPosition();
+        IntegratedServer sp = mc.getSingleplayerServer();
+        if (sp != null) {
+            // Singleplayer / hosting: let the server rebuild the chunks with the world's own generator.
+            List<Long> known = new java.util.ArrayList<>();
+            for (FloorDetector.Result r : log(mc, level.dimension()).all()) known.add(ChunkPos.pack(r.chunkX(), r.chunkZ()));
+            ChunkFloorMod.clientRequest(sp, mc.player.getUUID(), level.dimension(), useRadius ? "area" : "list", radius, known);
+            return 1;
+        }
         if (useRadius) {
             for (int dx = -radius; dx <= radius; dx++)
                 for (int dz = -radius; dz <= radius; dz++)
@@ -250,7 +329,7 @@ public class ChunkFloorClient implements ClientModInitializer {
                     + "Fly near them (/floorcheck list) and try again.").withStyle(ChatFormatting.YELLOW));
             return 0;
         }
-        c.getSource().sendFeedback(OpCommandRepair.start(mc, level, targets));
+        c.getSource().sendFeedback(OpCommandRepair.start(mc, level, serverKey(mc), targets));
         return 1;
     }
 
@@ -265,10 +344,10 @@ public class ChunkFloorClient implements ClientModInitializer {
                 + ", auto " + FloorConfig.clientAutoCheck + ", alerts " + FloorConfig.clientChatAlerts + ".")
                 .withStyle(ChatFormatting.GOLD));
         c.getSource().sendFeedback(Component.literal(
-                "/floorcheck scan | here | list [page] | fix [radius|here|stop] | clear | auto <true|false> | alerts <true|false> | below <y>")
+                "/floorcheck scan | scanall | here | list [page] | repair [radius|here|all|stop] | stop | seed [number] | clear | auto | alerts | below <y>")
                 .withStyle(ChatFormatting.GRAY));
         if (mc.getSingleplayerServer() != null) {
-            c.getSource().sendFeedback(Component.literal("Singleplayer: use /floorfix repair to regenerate the bad chunks.")
+            c.getSource().sendFeedback(Component.literal("You're hosting this world: /floorcheck repair rebuilds bad chunks with the world's own generator.")
                     .withStyle(ChatFormatting.GRAY));
         }
         return 1;

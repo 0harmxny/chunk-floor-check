@@ -15,8 +15,8 @@ public final class FloorConfig {
     public static int checkBelowY = 12;
     /** Repairs never place blocks above this Y (inclusive). Default 6. */
     public static int repairMaxY = 6;
-    /** Client OP repair: /fill commands sent per client tick. */
-    public static int clientOpCommandsPerTick = 2;
+    /** Client OP repair: commands sent per client tick (20 ticks per second). */
+    public static int clientOpCommandsPerTick = 10;
     /** A chunk is flagged if at least this many of its 256 columns are pure air from the floor up to checkBelowY. */
     public static int voidColumnThreshold = 16;
     /** A chunk is flagged if at least this many columns are missing bedrock on the floor layer. */
@@ -54,7 +54,7 @@ public final class FloorConfig {
         }
         checkBelowY = i(p, "checkBelowY", checkBelowY);
         repairMaxY = i(p, "repairMaxY", repairMaxY);
-        clientOpCommandsPerTick = Math.max(1, Math.min(20, i(p, "clientOpCommandsPerTick", clientOpCommandsPerTick)));
+        clientOpCommandsPerTick = Math.max(1, Math.min(50, i(p, "opCommandsPerTick", clientOpCommandsPerTick)));
         voidColumnThreshold = i(p, "voidColumnThreshold", voidColumnThreshold);
         missingBedrockThreshold = i(p, "missingBedrockThreshold", missingBedrockThreshold);
         clientAutoCheck = b(p, "clientAutoCheck", clientAutoCheck);
@@ -71,7 +71,7 @@ public final class FloorConfig {
         Properties p = new Properties();
         p.setProperty("checkBelowY", String.valueOf(checkBelowY));
         p.setProperty("repairMaxY", String.valueOf(repairMaxY));
-        p.setProperty("clientOpCommandsPerTick", String.valueOf(clientOpCommandsPerTick));
+        p.setProperty("opCommandsPerTick", String.valueOf(clientOpCommandsPerTick));
         p.setProperty("voidColumnThreshold", String.valueOf(voidColumnThreshold));
         p.setProperty("missingBedrockThreshold", String.valueOf(missingBedrockThreshold));
         p.setProperty("clientAutoCheck", String.valueOf(clientAutoCheck));

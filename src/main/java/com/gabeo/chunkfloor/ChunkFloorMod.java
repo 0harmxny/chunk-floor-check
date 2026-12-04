@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -395,18 +396,80 @@ public class ChunkFloorMod implements ModInitializer {
 
     private static int startAll(CommandContext<CommandSourceStack> c, boolean repair) {
         if (busy(c)) return 0;
-        ServerLevel level = c.getSource().getLevel();
+        return startAllJob(c.getSource().getLevel(), c.getSource(), repair);
+    }
+
+    private static int startAllJob(ServerLevel level, CommandSourceStack src, boolean repair) {
         if (!FloorDetector.shouldCheck(level.dimension())) {
-            c.getSource().sendFailure(Component.literal("The End is supposed to be void, nothing to check there."));
+            src.sendFailure(Component.literal("The End is supposed to be void, nothing to check there."));
             return 0;
         }
         List<Long> positions = savedChunks(level);
+        if (positions.isEmpty()) {
+            Path dimRoot = DimensionType.getStorageFolder(level.dimension(), level.getServer().getWorldPath(LevelResource.ROOT));
+            src.sendFailure(Component.literal("[FloorFix] No saved chunks found in " + dimRoot.resolve("region")
+                    + ". Save the world (or wait for an autosave) and try again."));
+            return 0;
+        }
         String what = repair ? "Repair of every saved chunk" : "Scan of every saved chunk";
-        job = new Job(level, c.getSource(), positions, repair, true, what);
-        c.getSource().sendSystemMessage(Component.literal("[FloorFix] " + what + " in " + level.dimension().identifier()
-                + " started (" + positions.size() + " chunks on disk). This can take a while; /floorfix stop to cancel.")
+        job = new Job(level, src, positions, repair, true, what);
+        src.sendSystemMessage(Component.literal("[FloorFix] " + what + " in " + level.dimension().identifier()
+                + " started (" + positions.size() + " chunks on disk). This can take a while; /floorcheck fix stop or /floorfix stop to cancel.")
                 .withStyle(ChatFormatting.AQUA));
         return 1;
+    }
+
+    /**
+     * Entry point for the client mod in singleplayer / when hosting: runs a scan or repair job on the
+     * integrated server as that player, without needing cheats. Called from the client thread.
+     * mode: "scanall", "repairall", "area" (radius around the player), "list" (positions + recorded bad chunks), "stop".
+     */
+    public static void clientRequest(MinecraftServer server, UUID playerId, ResourceKey<Level> dim, String mode,
+                                     int radius, List<Long> positions) {
+        server.execute(() -> {
+            ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+            ServerLevel level = server.getLevel(dim);
+            if (player == null || level == null) return;
+            CommandSourceStack src = player.createCommandSourceStack();
+            if (mode.equals("stop")) {
+                if (job == null) {
+                    src.sendFailure(Component.literal("[FloorFix] No repair or scan running."));
+                } else {
+                    job.finish();
+                    job = null;
+                    src.sendSystemMessage(Component.literal("[FloorFix] Stopped. Blocks already placed stay."));
+                }
+                return;
+            }
+            if (job != null) {
+                src.sendFailure(Component.literal("[FloorFix] A job is already running (" + job.what + "). /floorcheck fix stop first."));
+                return;
+            }
+            switch (mode) {
+                case "scanall" -> startAllJob(level, src, false);
+                case "repairall" -> startAllJob(level, src, true);
+                case "area" -> {
+                    ChunkPos cp = player.chunkPosition();
+                    List<Long> list = around(cp.x(), cp.z(), Math.max(0, radius));
+                    job = new Job(level, src, list, true, true, "Repair within " + radius + " chunks");
+                    src.sendSystemMessage(Component.literal("[FloorFix] Repairing within " + radius + " chunk(s) of you ("
+                            + list.size() + " chunks) with real terrain and ores, up to Y " + FloorConfig.repairMaxY + ".")
+                            .withStyle(ChatFormatting.AQUA));
+                }
+                default -> {
+                    LongLinkedOpenHashSet set = new LongLinkedOpenHashSet(positions);
+                    for (FloorDetector.Result r : log(level).all()) set.add(ChunkPos.pack(r.chunkX(), r.chunkZ()));
+                    if (set.isEmpty()) {
+                        src.sendFailure(Component.literal("[FloorFix] No bad chunks recorded yet. Fly around, or run /floorcheck scanall first."));
+                        return;
+                    }
+                    job = new Job(level, src, new ArrayList<>(set), true, true, "Repair of recorded bad chunks");
+                    src.sendSystemMessage(Component.literal("[FloorFix] Repairing " + set.size()
+                            + " recorded bad chunk(s) with real terrain and ores, up to Y " + FloorConfig.repairMaxY + ".")
+                            .withStyle(ChatFormatting.AQUA));
+                }
+            }
+        });
     }
 
     private static int repairLogged(CommandContext<CommandSourceStack> c) {

@@ -1,135 +1,67 @@
 package com.gabeo.chunkfloor;
 
+import java.util.Optional;
+
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.Level;
-import net.minecraft.world.level.NoiseColumn;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
-import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.feature.Feature;
 
 /**
- * Regenerates the bottom of a chunk (floor .. checkBelowY-1) from the world's own generator.
- *
- * Only blocks that are actually missing are filled: whole empty sections, columns that are pure air
- * all the way to the floor, and the bedrock floor layer. Anything players built below Y 12 in a section
- * that still has blocks is left alone.
+ * Server-side repair (singleplayer, LAN host, or a server with the mod): rebuilds the missing bottom of a
+ * chunk with the world's own generator, so caves, water and lava pockets match the world, then places
+ * vanilla ore features. Only air blocks at or below {@link FloorConfig#repairMaxY} are ever changed.
  */
 public final class FloorRepair {
 
-    /** Returns the number of blocks placed. */
+    /** Returns the number of blocks placed (ores not counted). */
     public static int repair(ServerLevel level, ChunkAccess chunk) {
+        FloorDetector.Result r = FloorDetector.check(chunk, level.dimension());
+        FloorPlan plan = FloorPlan.mask(chunk, level.dimension(), r);
+        if (plan == null) return 0;
+
         ChunkGenerator generator = level.getChunkSource().getGenerator();
         RandomState randomState = level.getChunkSource().randomState();
         long seed = level.getSeed();
-        boolean overworld = Level.OVERWORLD.equals(level.dimension());
-        boolean bedrockFloor = FloorDetector.expectsBedrock(level.dimension());
+        plan.generate((x, z) -> generator.getBaseColumn(x, z, level, randomState), seed);
 
-        int minY = chunk.getMinY();
-        int ceiling = Math.min(FloorConfig.checkBelowY, minY + chunk.getHeight());
-        if (ceiling <= minY) return 0;
-        // never place anything above repairMaxY
-        int fillTop = Math.min(ceiling, FloorConfig.repairMaxY + 1);
-
-        LevelChunkSection[] sections = chunk.getSections();
-        int nSec = sections.length;
-        boolean[] sectionVoid = new boolean[nSec];
-        for (int i = 0; i < nSec; i++) {
-            int bottom = minY + i * 16;
-            if (bottom >= ceiling) break;
-            LevelChunkSection s = sections[i];
-            sectionVoid[i] = (s == null || s.hasOnlyAir());
-        }
-
-        int baseX = chunk.getPos().getMinBlockX();
-        int baseZ = chunk.getPos().getMinBlockZ();
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        int placed = 0;
         int flags = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE;
-
-        for (int lx = 0; lx < 16; lx++) {
+        int placed = 0;
+        int baseX = plan.chunkX * 16, baseZ = plan.chunkZ * 16;
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int y = plan.minY; y < plan.top; y++) {
             for (int lz = 0; lz < 16; lz++) {
-                int wx = baseX + lx, wz = baseZ + lz;
-
-                boolean columnVoid = true;
-                for (int y = minY; y < ceiling; y++) {
-                    if (!chunk.getBlockState(pos.set(wx, y, wz)).isAir()) {
-                        columnVoid = false;
-                        break;
-                    }
-                }
-                boolean anySectionVoid = false;
-                for (int i = 0; i < nSec && minY + i * 16 < ceiling; i++) {
-                    if (sectionVoid[i]) {
-                        anySectionVoid = true;
-                        break;
-                    }
-                }
-                BlockState floorNow = chunk.getBlockState(pos.set(wx, minY, wz));
-                boolean floorMissing = bedrockFloor && !floorNow.is(Blocks.BEDROCK) && isNaturalOrEmpty(floorNow);
-
-                if (!columnVoid && !anySectionVoid && !floorMissing) continue;
-
-                NoiseColumn col = generator.getBaseColumn(wx, wz, level, randomState);
-
-                for (int y = minY; y < fillTop; y++) {
-                    int idx = (y - minY) >> 4;
-                    boolean fill = columnVoid || (idx < nSec && sectionVoid[idx]);
-                    boolean isFloor = y == minY;
-                    if (!fill && !(isFloor && floorMissing)) continue;
-
-                    pos.set(wx, y, wz);
-                    BlockState current = chunk.getBlockState(pos);
-                    if (!fill && !isNaturalOrEmpty(current)) continue;
-
-                    BlockState gen = col.getBlock(y);
-                    gen = postProcess(gen, wx, y, wz, minY, seed, overworld, bedrockFloor);
-                    if (gen.isAir() && current.isAir()) continue;
-                    if (!current.isAir() && fill && !(isFloor && floorMissing)) continue; // never overwrite existing blocks
-                    if (gen.equals(current)) continue;
-                    if (level.setBlock(pos.immutable(), gen, flags)) placed++;
+                for (int lx = 0; lx < 16; lx++) {
+                    BlockState st = plan.masked(lx, y, lz) ? plan.get(lx, y, lz) : null;
+                    if (st == null) continue;
+                    pos.set(baseX + lx, y, baseZ + lz);
+                    if (!level.getBlockState(pos).isAir()) continue; // never overwrite anything
+                    if (level.setBlock(pos.immutable(), st, flags)) placed++;
                 }
             }
         }
+
+        RandomSource rnd = plan.chunkRandom(seed, 0x0BE5L);
+        var features = level.registryAccess().lookupOrThrow(Registries.FEATURE);
+        for (FloorPlan.Ore ore : plan.ores) {
+            try {
+                Optional<Holder.Reference<Feature>> f = features.get(
+                        ResourceKey.create(Registries.FEATURE, Identifier.parse(ore.feature())));
+                f.ifPresent(h -> h.value().place(level, generator, rnd, new BlockPos(ore.x(), ore.y(), ore.z())));
+            } catch (Exception e) {
+                ChunkFloorMod.LOG.debug("Could not place {} at {} {} {}", ore.feature(), ore.x(), ore.y(), ore.z(), e);
+            }
+        }
         return placed;
-    }
-
-    private static boolean isNaturalOrEmpty(BlockState s) {
-        return s.isAir() || s.is(Blocks.STONE) || s.is(Blocks.DEEPSLATE) || s.is(Blocks.NETHERRACK)
-                || s.is(Blocks.WATER) || s.is(Blocks.LAVA) || s.is(Blocks.TUFF);
-    }
-
-    /** Applies the parts of vanilla surface rules that matter below Y 12: bedrock floor and deepslate. */
-    private static BlockState postProcess(BlockState gen, int x, int y, int z, int minY, long seed,
-                                          boolean overworld, boolean bedrockFloor) {
-        if (bedrockFloor && y < minY + 5) {
-            // vanilla "bedrock_floor": always at minY, fading out by minY+5
-            double chance = (double) (minY + 5 - y) / 5.0;
-            if (y == minY || rand(seed, x, y, z, 0x5BEDL) < chance) return Blocks.BEDROCK.defaultBlockState();
-        }
-        if (overworld && gen.is(Blocks.STONE) && y < 8) {
-            // vanilla deepslate gradient: always below 0, fading out by Y 8
-            double chance = y < 0 ? 1.0 : (8.0 - y) / 8.0;
-            if (rand(seed, x, y, z, 0xDEE95L) < chance) return Blocks.DEEPSLATE.defaultBlockState();
-        }
-        return gen;
-    }
-
-    private static double rand(long seed, int x, int y, int z, long salt) {
-        long h = seed ^ salt;
-        h ^= x * 0x9E3779B97F4A7C15L;
-        h ^= y * 0xC2B2AE3D27D4EB4FL;
-        h ^= z * 0x165667B19E3779F9L;
-        h ^= (h >>> 33);
-        h *= 0xff51afd7ed558ccdL;
-        h ^= (h >>> 33);
-        h *= 0xc4ceb9fe1a85ec53L;
-        h ^= (h >>> 33);
-        return (h >>> 11) * 0x1.0p-53;
     }
 
     private FloorRepair() {}
