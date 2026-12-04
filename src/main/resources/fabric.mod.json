@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "chunkfloorcheck",
+  "version": "1.1.0",
+  "name": "Chunk Floor Check",
+  "description": "Checks loaded and previously loaded chunks for void / missing terrain below Y 12 and can regenerate the bottom of broken chunks down to the world floor (-64). Client: /floorcheck. Singleplayer/server: /floorfix. With OP on any server: /floorcheck fix. Repairs never go above Y 6.",
+  "authors": ["gabeo", "Claude"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.gabeo.chunkfloor.ChunkFloorMod"],
+    "client": ["com.gabeo.chunkfloor.client.ChunkFloorClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.0",
+    "minecraft": "~26.3",
+    "fabric-api": "*",
+    "java": ">=21"
+  }
+}
